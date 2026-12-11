@@ -166,8 +166,11 @@ def _relative_expiry(row):
     raw = row.get('SsDeleteDate')
     if raw is None or (isinstance(raw, float) and pd.isna(raw)):
         return None
-    text = str(raw).strip().split()[0]
-    if not text or text.startswith('1499'):
+    text = str(raw).strip()
+    if not text:
+        return None
+    text = text.split()[0]
+    if text.startswith('1499'):
         return None
     return shamsi_end_to_gregorian(text)
 

@@ -383,11 +383,10 @@ def run():
 
             start_date = _parse_shamsi_date(row['StartDate'])
             end_raw = row['EndDate']
-            end_text = (
-                str(end_raw).strip().split()[0]
-                if end_raw is not None and not (isinstance(end_raw, float) and pd.isna(end_raw))
-                else ''
-            )
+            end_text = ''
+            if end_raw is not None and not (isinstance(end_raw, float) and pd.isna(end_raw)):
+                end_text = str(end_raw).strip()
+                end_text = end_text.split()[0] if end_text else ''
             if end_text == OPEN_END_SHAMSI:
                 end_date = None
             else:

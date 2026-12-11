@@ -44,7 +44,10 @@ def repair_shamsi_end_date(shamsi_str):
     """
     if shamsi_str is None:
         return None
-    text = str(shamsi_str).strip().split()[0]
+    text = str(shamsi_str).strip()
+    if not text:
+        return None
+    text = text.split()[0]
     parts = text.split('/')
     if len(parts) != 3:
         return None
