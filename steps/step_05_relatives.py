@@ -4,7 +4,7 @@ import pandas as pd
 import warnings
 from db_core import get_connections
 from utils.data_helpers import clean_value, clean_persian_text
-from utils.date_helpers import shamsi_to_gregorian
+from utils.date_helpers import shamsi_end_to_gregorian, shamsi_to_gregorian
 from utils.lookup_helpers import ensure_lookup_codes, sync_lookup
 from utils.rahkaran_cache import invalidate_lookup_cache
 from utils.hcm_extra_settings import ensure_hcm_extra_fields
@@ -141,6 +141,35 @@ def _status_codes_from_sponsor(sponsor_status_id):
         physical = 1  # سالم
     marital = SPONSOR_MARITAL_STATUS.get(sid)
     return education, physical, marital
+
+
+CHILD_RELATIONS = {30003, 30004}
+
+
+def _is_child_relation(source_related_id):
+    return _as_int(source_related_id) in CHILD_RELATIONS
+
+
+def _include_in_sonship(row):
+    """مشمول حق اولاد: active sponsorship of a son or daughter."""
+    if not _is_child_relation(row.get('SourceRelatedID')):
+        return 0
+    ship = _as_int(row.get('SponsorShipStatus'))
+    active = _as_int(row.get('SsActive'))
+    return 1 if ship == 1 and active == 1 else 0
+
+
+def _relative_expiry(row):
+    """Sponsorship delete date. 1499 and dates that do not convert stay empty."""
+    if not _is_child_relation(row.get('SourceRelatedID')):
+        return None
+    raw = row.get('SsDeleteDate')
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return None
+    text = str(raw).strip().split()[0]
+    if not text or text.startswith('1499'):
+        return None
+    return shamsi_end_to_gregorian(text)
 
 
 def setup_relative_mapping_table(cursor):
@@ -289,6 +318,8 @@ def run():
                 ss.HRS_CreateStatusID_fk AS CreateStatusID,
                 pb.HRS_PayBaseName AS CreateStatusName,
                 ss.HRS_SponserShipStatus AS SponsorShipStatus,
+                ss.HRS_SsActive AS SsActive,
+                ss.HRS_SsDeleteDate AS SsDeleteDate,
                 ss.HRS_InsuranceStatusID_fk AS InsuranceStatusID,
                 ss.HRS_SsFirstName AS FirstName,
                 ss.HRS_SsLastName AS LastName,
@@ -440,22 +471,31 @@ def run():
         marriage_last_id = _ensure_table_id(dest_cursor, 'HCM3.EmployeeMarriage', 0)
         insurance_last_id = _ensure_table_id(dest_cursor, 'HCM3.EmployeeRelativeInsurance', 0)
 
-        insert_relative_sql = """
+        dest_cursor.execute(
+            "SELECT COL_LENGTH('HCM3.EmployeeRelative', 'ExpiryDate')"
+        )
+        has_expiry = dest_cursor.fetchone()[0] is not None
+        expiry_col = ", ExpiryDate" if has_expiry else ""
+        expiry_val = ", ?" if has_expiry else ""
+        expiry_set = "ExpiryDate = COALESCE(ExpiryDate, ?)," if has_expiry else ""
+        insert_relative_sql = f"""
             INSERT INTO HCM3.EmployeeRelative (
                 EmployeeRelativeID, EmployeeRef, FirstName, LastName, FatherName,
                 RelationCode, AllegianceCode, NationalID, IDNumber, BirthDate,
                 DegreeCode, EducationStateCode, PhysicalStateCode, MaritalStatusCode,
                 EmployeeRelativeExtra1Code,
-                IsFourthChild, IncludeInSonshipPay, EffectiveDate, RelativeType,
+                IsFourthChild, IncludeInSonshipPay, EffectiveDate{expiry_col}, RelativeType,
                 CreationDate, Creator, LastModificationDate, LastModifier
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, 1, GETDATE(), 1, GETDATE(), 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?{expiry_val}, 1, GETDATE(), 1, GETDATE(), 1)
         """
-        update_relative_status_sql = """
+        update_relative_status_sql = f"""
             UPDATE HCM3.EmployeeRelative
             SET EducationStateCode = ?,
                 PhysicalStateCode = ?,
                 MaritalStatusCode = ?,
                 EmployeeRelativeExtra1Code = ?,
+                IncludeInSonshipPay = CASE WHEN ? = 1 THEN 1 ELSE IncludeInSonshipPay END,
+                {expiry_set}
                 LastModificationDate = GETDATE(),
                 LastModifier = 1
             WHERE EmployeeRelativeID = ?
@@ -564,13 +604,18 @@ def run():
                 cause_name = row.get('CreateStatusClean')
                 if cause_name:
                     extra1_code = name_to_extra1.get(cause_name)
+            sonship = _include_in_sonship(row)
+            expiry = _relative_expiry(row) if has_expiry else None
 
             if source_sponsor_id in already_mapped:
                 dest_rel_id = already_mapped[source_sponsor_id]
-                dest_cursor.execute(
-                    update_relative_status_sql,
-                    (education_code, physical_code, marital_code, extra1_code, dest_rel_id),
-                )
+                update_params = [
+                    education_code, physical_code, marital_code, extra1_code, sonship,
+                ]
+                if has_expiry:
+                    update_params.append(expiry)
+                update_params.append(dest_rel_id)
+                dest_cursor.execute(update_relative_status_sql, update_params)
                 relatives_status_updated += 1
                 maybe_insert_insurance(source_sponsor_id, dest_rel_id, row)
                 skipped_already_mapped += 1
@@ -600,7 +645,7 @@ def run():
             effective_date = birth_date
 
             relative_last_id += 1
-            dest_cursor.execute(insert_relative_sql, (
+            insert_params = [
                 relative_last_id,
                 employee_id,
                 first_name,
@@ -614,8 +659,12 @@ def run():
                 physical_code,
                 marital_code,
                 extra1_code,
+                sonship,
                 effective_date,
-            ))
+            ]
+            if has_expiry:
+                insert_params.append(expiry)
+            dest_cursor.execute(insert_relative_sql, insert_params)
             dest_cursor.execute(insert_mapping_sql, (source_sponsor_id, relative_last_id))
             already_mapped[source_sponsor_id] = relative_last_id
             relatives_inserted += 1

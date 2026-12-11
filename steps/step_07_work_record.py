@@ -2,7 +2,7 @@ import pandas as pd
 import warnings
 from datetime import date
 from db_core import get_connections
-from utils.data_helpers import clean_persian_text
+from utils.data_helpers import clean_persian_text, normalize_persian
 from utils.date_helpers import shamsi_to_gregorian
 from utils.lookup_helpers import ensure_degree_mappings, ensure_lookup_codes
 from utils.hcm_extra_settings import ensure_hcm_extra_fields
@@ -18,6 +18,8 @@ warnings.filterwarnings('ignore', category=UserWarning)
 DEFAULT_ORG_NAME = '-'
 OPEN_END_SHAMSI = '1499/12/29'
 DEFAULT_DEGREE_CODE = 1
+UNKNOWN_DEGREE_CODE = 36
+UNKNOWN_DEGREE_TITLE = 'نامشخص'
 
 # WorkType codes = HRS_EshType (SYS3.Lookup Type = WorkType)
 WORK_TYPE_LOOKUP_VALUES = {
@@ -296,6 +298,21 @@ def run():
             dest_cursor,
             work_df[['SourceDegreeID', 'DegreeName']],
         )
+        degree_ready = ensure_lookup_codes(
+            dest_cnxn,
+            dest_cursor,
+            'EducationDegree',
+            {UNKNOWN_DEGREE_CODE: UNKNOWN_DEGREE_TITLE},
+        )
+        stored_unknown = normalize_persian(degree_ready.get(UNKNOWN_DEGREE_CODE) or '')
+        if stored_unknown == normalize_persian(UNKNOWN_DEGREE_TITLE):
+            unknown_degree_code = UNKNOWN_DEGREE_CODE
+        else:
+            unknown_degree_code = DEFAULT_DEGREE_CODE
+            print(
+                "  -> EducationDegree code 36 is already used for another value. "
+                "Service records with no source degree stay on دیپلم."
+            )
 
         print("Ensuring WorkType lookup values...")
         ensure_lookup_codes(
@@ -360,6 +377,10 @@ def run():
                 Extra2Code = ?,
                 InsuranceDuration = ?,
                 JobRef = ?,
+                EducationDegreeCode = CASE
+                    WHEN ? = 1 AND ISNULL(EducationDegreeCode, 1) = 1 THEN ?
+                    ELSE EducationDegreeCode
+                END,
                 LastModificationDate = GETDATE(),
                 LastModifier = 1
             WHERE EmployeeWorkRecordID = ?
@@ -394,6 +415,13 @@ def run():
             source_job_id = _positive_fk(row.get('SourceJobID'))
             job_ref = job_map.get(source_job_id) if source_job_id else None
             role = _work_record_role(row)
+            try:
+                source_degree_id = int(row['SourceDegreeID'])
+            except (TypeError, ValueError):
+                source_degree_id = 0
+            if isinstance(row['SourceDegreeID'], float) and pd.isna(row['SourceDegreeID']):
+                source_degree_id = 0
+            missing_degree = source_degree_id <= 0
 
             if source_id in already_mapped:
                 dest_wr_id = already_mapped[source_id]
@@ -407,6 +435,8 @@ def run():
                         extra2_code,
                         insurance_duration,
                         job_ref,
+                        1 if missing_degree else 0,
+                        unknown_degree_code,
                         dest_wr_id,
                     ),
                 )
@@ -444,14 +474,13 @@ def run():
             score = _positive_score(row['Score'])
             description = clean_persian_text(row['Note'])
 
-            degree_code = DEFAULT_DEGREE_CODE
-            try:
-                source_degree_id = int(row['SourceDegreeID'])
-            except (TypeError, ValueError):
-                source_degree_id = 0
-            if source_degree_id > 0 and source_degree_id in degree_id_map:
+            if missing_degree:
+                degree_code = unknown_degree_code
+                defaulted_degree += 1
+            elif source_degree_id in degree_id_map:
                 degree_code = int(degree_id_map[source_degree_id])
             else:
+                degree_code = DEFAULT_DEGREE_CODE
                 defaulted_degree += 1
 
             work_last_id += 1

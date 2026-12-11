@@ -1,4 +1,5 @@
 """Shared org master migration helpers (Department, Post, Job, EmploymentType, Place)."""
+import jdatetime
 import pandas as pd
 from utils.data_helpers import clean_value, clean_persian_text, normalize_persian
 from utils.lookup_helpers import sync_lookup, ensure_lookup_codes, ensure_lookup_info
@@ -8,12 +9,20 @@ DEFAULT_TITLE = '-'
 DEFAULT_JOB_CLASS_CODE = 1
 DEFAULT_JOB_GROUP_CODE = 1
 CHILD_JOB_RANK_NUMBER = 1
+# HCM3.Job.ClassCode → SYS3.Lookup JobClass (رسته شغلی).
+JOB_CLASS_LOOKUP = 'JobClass'
+# Type-2 roots whose children are the رسته (اداری مالی، فنی و مهندسی، …).
+JOB_CLASS_ROOT_IDS = (100000, 200000)
 
 # Post Extra lookups (SYS3.Lookup Type / LookupInfo)
 POST_EXTRA1_LOOKUP = 'PostExtra1'  # کد توانیر / کد سازمانی پست
 POST_EXTRA2_LOOKUP = 'PostExtra2'  # شناسه HRS
 POST_EXTRA3_LOOKUP = 'PostExtra3'  # سطح پست
 POST_EXTRA4_LOOKUP = 'PostExtra4'  # کد حسابداری
+POST_EXTRA5_LOOKUP = 'PostExtra5'  # سایر ۵ پست: شغل × شیفت حداکثر
+POST_EXTRA5_TITLE = 'سایر ۵ پست'
+POST_JOB_PAYBASE = 9507            # شغل پست
+POST_SHIFT_PAYBASE = 9532          # شیفت / حداکثر
 POST_EXTRA1_TITLE = 'کد توانیر'
 POST_EXTRA2_TITLE = 'شناسه HRS'
 POST_LEVEL_PAYBASE = 9508          # سطح پست سازمانی
@@ -1084,6 +1093,129 @@ def ensure_regional_division_types_from_geo_domain(source_cnxn, dest_cnxn, dest_
     return {int(c): int(c) for c in code_to_value}
 
 
+def _has_column(cursor, table, column):
+    cursor.execute("SELECT COL_LENGTH(?, ?)", (table, column))
+    row = cursor.fetchone()
+    return row is not None and row[0] is not None
+
+
+def _shamsi_sort_key(raw):
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return None
+    text = str(raw).strip().split()[0]
+    parts = text.split('/')
+    if len(parts) != 3:
+        return None
+    try:
+        year, month, day = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    if year <= 0 or not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    return f"{year:04d}/{month:02d}/{day:02d}"
+
+
+def _load_post_extra5(source_cnxn, dest_cnxn, dest_cursor):
+    """
+    Post.Extra5Code = job id × 10 + shift.
+    Job is the current PayBase 9507 value. Shift is 1 when the current
+    PayBase 9532 value contains «اکثر», otherwise 0.
+    Lookup titles come from jobs scored under parameter set 5.
+    """
+    dest_cursor.execute(
+        "SELECT 1 FROM SYS3.LookupInfo WHERE Type = ?",
+        (POST_EXTRA5_LOOKUP,),
+    )
+    if dest_cursor.fetchone() is None:
+        ensure_lookup_info(dest_cursor, POST_EXTRA5_LOOKUP, POST_EXTRA5_TITLE)
+
+    today = jdatetime.date.today()
+    today_key = f"{today.year:04d}/{today.month:02d}/{today.day:02d}"
+    extra_df = pd.read_sql(
+        """
+        SELECT
+            TBL_PostID_fk AS SourcePostID,
+            HRS_PayBaseID_fk AS PayBaseID,
+            LTRIM(RTRIM(CAST(TBL_PeiValue AS nvarchar(200)))) AS ExtraValue,
+            TBL_PeiStartDate AS StartDate,
+            TBL_PeiEndDate AS EndDate
+        FROM dbo.TBL_PostExtraInfo
+        WHERE HRS_PayBaseID_fk IN (?, ?)
+          AND TBL_PostID_fk > 0
+          AND LTRIM(RTRIM(CAST(TBL_PeiValue AS nvarchar(200)))) NOT IN (N'', N'0', N'0.0')
+        """,
+        source_cnxn,
+        params=[POST_JOB_PAYBASE, POST_SHIFT_PAYBASE],
+    )
+    current = {}
+    for row in extra_df.itertuples(index=False):
+        start_key = _shamsi_sort_key(row.StartDate)
+        end_key = _shamsi_sort_key(row.EndDate)
+        if start_key is None or end_key is None or not (start_key <= today_key <= end_key):
+            continue
+        key = (int(row.SourcePostID), int(row.PayBaseID))
+        previous = current.get(key)
+        if previous is None or start_key > previous[0]:
+            current[key] = (start_key, str(row.ExtraValue))
+
+    extra5_by_post = {}
+    for source_id in {post_id for post_id, _paybase in current}:
+        job_row = current.get((source_id, POST_JOB_PAYBASE))
+        if job_row is None:
+            continue
+        job_code = _same_number_code(job_row[1])
+        if job_code is None:
+            continue
+        shift_row = current.get((source_id, POST_SHIFT_PAYBASE))
+        shift_text = shift_row[1] if shift_row else ''
+        shift = 1 if ('اکثر' in shift_text or 'اكثر' in shift_text) else 0
+        code = job_code * 10 + shift
+        if code > SQL_INT_MAX:
+            continue
+        extra5_by_post[source_id] = code
+
+    job_df = pd.read_sql(
+        """
+        SELECT DISTINCT s.TBL_JobID_fk AS JobID, j.TBL_JobName AS JobName
+        FROM dbo.HRS_JobHistoryScore s
+        LEFT JOIN dbo.TBL_Job j ON j.TBL_JobID = s.TBL_JobID_fk
+        WHERE s.TBL_PsID_fk = 5
+          AND s.TBL_JobID_fk > 0
+        """,
+        source_cnxn,
+    )
+    planned = {}
+    for row in job_df.itertuples(index=False):
+        job_id = _same_number_code(row.JobID)
+        if job_id is None:
+            continue
+        title = clean_persian_text(row.JobName) or f'شغل {job_id}'
+        for shift, suffix in ((0, ''), (1, ' - حداکثر')):
+            code = job_id * 10 + shift
+            if code <= SQL_INT_MAX:
+                planned[code] = (title + suffix)[:200]
+    ready = ensure_lookup_codes(
+        dest_cnxn, dest_cursor, POST_EXTRA5_LOOKUP, planned
+    )
+    usable = {
+        code
+        for code, title in planned.items()
+        if normalize_persian(ready.get(code) or '') == normalize_persian(title)
+    }
+    extra5_by_post = {
+        post_id: code
+        for post_id, code in extra5_by_post.items()
+        if code in usable
+    }
+    skipped = sum(1 for code in planned if code not in usable)
+    if skipped:
+        print(
+            f"  -> PostExtra5 codes already used for another value (not stored): {skipped}."
+        )
+    print(f"  -> Post Extra5 (سایر ۵ پست) mapped for {len(extra5_by_post)} post(s).")
+    return extra5_by_post
+
+
 def _same_number_code(raw):
     """Positive SQL int whose lookup code and value are that same number."""
     text = str(raw).strip()
@@ -1346,6 +1478,10 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
     extra1_by_post, extra2_by_post, extra3_by_post, extra4_by_post = (
         _load_post_extra_maps(source_cnxn, dest_cnxn, dest_cursor)
     )
+    has_extra5 = _has_column(dest_cursor, 'HCM3.Post', 'Extra5Code')
+    extra5_by_post = (
+        _load_post_extra5(source_cnxn, dest_cnxn, dest_cursor) if has_extra5 else {}
+    )
     geo_by_post = _load_post_geo_domain_codes(source_cnxn)
 
     source_df = pd.read_sql("""
@@ -1402,6 +1538,7 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
             extra2_by_post.get(source_id),
             extra3_by_post.get(source_id),
             extra4_by_post.get(source_id),
+            extra5_by_post.get(source_id),
             geo_by_post.get(source_id),
         )
 
@@ -1424,13 +1561,15 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
     """
     if not missing_df.empty:
         last_id = ensure_table_id(dest_cursor, 'HCM3.Post', 0)
-        insert_sql = """
+        extra5_col = ", Extra5Code" if has_extra5 else ""
+        extra5_mark = ", ?" if has_extra5 else ""
+        insert_sql = f"""
             INSERT INTO HCM3.Post (
                 PostID, Code, Title, LevelCode, TypeCode,
                 RegionalDivisionTypeCode, RegionalDivisionRef,
-                Extra1Code, Extra2Code, Extra3Code, Extra4Code, Status,
+                Extra1Code, Extra2Code, Extra3Code, Extra4Code{extra5_col}, Status,
                 CreationDate, Creator, LastModificationDate, LastModifier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, GETDATE(), 1, GETDATE(), 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra5_mark}, ?, GETDATE(), 1, GETDATE(), 1)
         """
 
         for _, row in missing_df.iterrows():
@@ -1442,7 +1581,7 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
             level_code = _level_code(row)
             type_code = _type_code(row)
             regional_ref = _regional_ref(row)
-            extra1, extra2, extra3, extra4, rd_type = _extra_fields(source_id)
+            extra1, extra2, extra3, extra4, extra5, rd_type = _extra_fields(source_id)
 
             # Conceptual match: (Code, Title) only — Extra fields are not identity
             existing_id = code_title_index.get(_code_title_key(code, title))
@@ -1454,13 +1593,14 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
                 continue
 
             last_id += 1
-            dest_cursor.execute(
-                insert_sql,
-                (
-                    last_id, code, title, level_code, type_code,
-                    rd_type, regional_ref, extra1, extra2, extra3, extra4, status,
-                ),
-            )
+            insert_params = [
+                last_id, code, title, level_code, type_code,
+                rd_type, regional_ref, extra1, extra2, extra3, extra4,
+            ]
+            if has_extra5:
+                insert_params.append(extra5)
+            insert_params.append(status)
+            dest_cursor.execute(insert_sql, insert_params)
             dest_cursor.execute(insert_mapping_sql, (source_id, last_id))
             result[source_id] = last_id
             claimed_dest_ids.add(last_id)
@@ -1480,11 +1620,14 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
 
     # Backfill / upsert fields on already-mapped posts.
     updated = 0
-    update_sql = """
+    extra5_set = "Extra5Code = COALESCE(Extra5Code, ?)," if has_extra5 else ""
+    extra5_cmp = "OR (Extra5Code IS NULL AND ? IS NOT NULL)" if has_extra5 else ""
+    update_sql = f"""
         UPDATE HCM3.Post
         SET Title = ?, LevelCode = ?, TypeCode = ?,
             RegionalDivisionTypeCode = ?, RegionalDivisionRef = ?,
             Extra1Code = ?, Extra2Code = ?, Extra3Code = ?, Extra4Code = ?,
+            {extra5_set}
             Status = ?,
             LastModificationDate = GETDATE(), LastModifier = 1
         WHERE PostID = ?
@@ -1499,6 +1642,7 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
             OR ISNULL(Extra3Code, -2147483648) <> ISNULL(?, -2147483648)
             OR ISNULL(Extra4Code, -2147483648) <> ISNULL(?, -2147483648)
             OR ISNULL(Status, -1) <> ISNULL(?, -1)
+            {extra5_cmp}
           )
     """
     for _, row in source_df.iterrows():
@@ -1513,16 +1657,21 @@ def ensure_posts(source_cnxn, dest_cnxn, dest_cursor):
         level_code = _level_code(row)
         type_code = _type_code(row)
         regional_ref = _regional_ref(row)
-        extra1, extra2, extra3, extra4, rd_type = _extra_fields(source_id)
-        dest_cursor.execute(
-            update_sql,
-            (
-                title, level_code, type_code, rd_type, regional_ref,
-                extra1, extra2, extra3, extra4, status, dest_id,
-                title, level_code, type_code, rd_type, regional_ref,
-                extra1, extra2, extra3, extra4, status,
-            ),
-        )
+        extra1, extra2, extra3, extra4, extra5, rd_type = _extra_fields(source_id)
+        update_params = [
+            title, level_code, type_code, rd_type, regional_ref,
+            extra1, extra2, extra3, extra4,
+        ]
+        if has_extra5:
+            update_params.append(extra5)
+        update_params.extend([
+            status, dest_id,
+            title, level_code, type_code, rd_type, regional_ref,
+            extra1, extra2, extra3, extra4, status,
+        ])
+        if has_extra5:
+            update_params.append(extra5)
+        dest_cursor.execute(update_sql, update_params)
         if dest_cursor.rowcount:
             updated += 1
     if updated:
@@ -1743,6 +1892,146 @@ def ensure_post_types_from_paybase(source_cnxn, dest_cnxn, dest_cursor):
     return result
 
 
+def _job_class_key(text):
+    """Fold a رسته title so «فنی مهندسی» and «فنی و مهندسی» compare equal."""
+    text = normalize_persian(clean_persian_text(text) or '')
+    if not text:
+        return ''
+    text = text.replace('\u200c', ' ')
+    while '  ' in text:
+        text = text.replace('  ', ' ')
+    text = text.replace(' و ', ' ')
+    return text.replace(' ', '')
+
+
+def _job_class_titles(source_cnxn):
+    """
+    Source رسته titles: TBL_JobCategory, plus the class nodes that sit
+    directly under اختصاصی / عمومی (for example فناوری اطلاعات).
+    """
+    categories = pd.read_sql(
+        """
+        SELECT TBL_JcDescription AS Title
+        FROM dbo.TBL_JobCategory
+        WHERE TBL_JcID > 0
+          AND LTRIM(RTRIM(ISNULL(TBL_JcDescription, N''))) NOT IN (N'', N'-------')
+        """,
+        source_cnxn,
+    )
+    tree_classes = pd.read_sql(
+        """
+        SELECT TBL_JobName AS Title
+        FROM dbo.TBL_Job
+        WHERE TBL_JobID > 0
+          AND TBL_JobParentID_fk IN ({roots})
+        """.format(roots=",".join(str(i) for i in JOB_CLASS_ROOT_IDS)),
+        source_cnxn,
+    )
+    titles = []
+    seen = set()
+    for frame in (categories, tree_classes):
+        for raw in frame['Title'].tolist():
+            title = clean_persian_text(raw)
+            key = _job_class_key(title)
+            if not title or not key or key in seen:
+                continue
+            seen.add(key)
+            titles.append(title)
+    return titles
+
+
+def _sync_job_class_lookup(dest_cnxn, dest_cursor, titles):
+    """
+    Reuse a JobClass code when the folded title already exists
+    (اداری مالی → اداری و مالی, فنی مهندسی → فنی و مهندسی).
+    Insert a code only for a source رسته the destination does not have.
+    Returns folded title → lookup Code.
+    """
+    lookup_df = pd.read_sql(
+        "SELECT Code, Value FROM SYS3.Lookup WHERE Type = 'JobClass'",
+        dest_cnxn,
+    )
+    key_to_code = {}
+    for _, row in lookup_df.iterrows():
+        key = _job_class_key(row['Value'])
+        if key and key not in key_to_code:
+            key_to_code[key] = int(row['Code'])
+
+    missing = []
+    for title in titles:
+        key = _job_class_key(title)
+        if key and key not in key_to_code:
+            missing.append(normalize_persian(title))
+    if missing:
+        synced = sync_lookup(dest_cnxn, dest_cursor, JOB_CLASS_LOOKUP, missing)
+        for title in missing:
+            code = synced.get(title)
+            key = _job_class_key(title)
+            if code is not None and key:
+                key_to_code[key] = int(code)
+    return key_to_code
+
+
+def _resolve_job_class_codes(source_cnxn, key_to_code):
+    """
+    SourceJobID → JobClass code.
+
+    The class is the nearest ancestor whose title is a رسته, or a بخش
+    heading that names one («بخش 40000…فنی و مهندسی», «دفتری اداری»,
+    «مشاغل فنی»).
+    """
+    jobs = pd.read_sql(
+        """
+        SELECT TBL_JobID AS SourceJobID,
+               ISNULL(TBL_JobParentID_fk, 0) AS ParentID,
+               TBL_JobName AS JobName
+        FROM dbo.TBL_Job
+        WHERE TBL_JobID > 0
+        """,
+        source_cnxn,
+    )
+    names = {}
+    parents = {}
+    for _, row in jobs.iterrows():
+        source_id = int(row['SourceJobID'])
+        names[source_id] = row['JobName']
+        parent_id = int(row['ParentID'] or 0)
+        parents[source_id] = parent_id if parent_id > 0 else 0
+
+    def match_node(job_id):
+        raw = clean_persian_text(names.get(job_id)) or ''
+        key = _job_class_key(raw)
+        if key in key_to_code:
+            return key_to_code[key]
+        if not raw.startswith('بخش'):
+            return None
+        hits = [item for item in key_to_code if item and item in key]
+        if hits:
+            return key_to_code[max(hits, key=len)]
+        # بخش 10000 is «دفتری اداری», بخش 20000 is «مشاغل فنی».
+        # The full رسته title is not in those headings.
+        if 'فنی' in key and 'فنیمهندسی' in key_to_code:
+            return key_to_code['فنیمهندسی']
+        if 'اداری' in key and 'اداریمالی' in key_to_code:
+            return key_to_code['اداریمالی']
+        return None
+
+    resolved = {}
+    for source_id in names:
+        seen = set()
+        current = source_id
+        found = None
+        while current and current not in seen:
+            seen.add(current)
+            found = match_node(current)
+            if found is not None:
+                break
+            current = parents.get(current) or 0
+        if found is not None:
+            resolved[source_id] = found
+    return resolved
+
+
 def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
     """
     Migrate TBL_Job -> HCM3.Job (insert missing + update mapped).
@@ -1760,6 +2049,15 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
         FROM dbo.TBL_Job
         WHERE TBL_JobID > 0
     """, source_cnxn)
+
+    class_titles = _job_class_titles(source_cnxn)
+    class_by_key = _sync_job_class_lookup(dest_cnxn, dest_cursor, class_titles)
+    class_by_source = _resolve_job_class_codes(source_cnxn, class_by_key)
+    print(
+        f"  -> Job class (رسته): {len(class_by_source)} job(s) matched, "
+        f"{int((source_df['SourceJobID'] > 0).sum()) - len(class_by_source)} "
+        f"left without a source class."
+    )
 
     existing_df = pd.read_sql(
         "SELECT SourceJobID, DestJobID FROM master.dbo.JobMigrationMapping",
@@ -1848,9 +2146,10 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
             if code != base_code or unique_title != title:
                 uniquified += 1
             last_id += 1
+            class_code = class_by_source.get(source_id, DEFAULT_JOB_CLASS_CODE)
             dest_cursor.execute(
                 insert_sql,
-                (last_id, code, unique_title, DEFAULT_JOB_CLASS_CODE, status),
+                (last_id, code, unique_title, class_code, status),
             )
             dest_cursor.execute(insert_mapping_sql, (source_id, last_id))
             result[source_id] = last_id
@@ -1881,9 +2180,10 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
             row['JobName'], row['JobCode'], source_id, title_max=400
         )
         status = _active_status(row['JobActive'])
-        mapped_rows.append((source_id, dest_id, base_code, title, status))
+        class_code = class_by_source.get(source_id)
+        mapped_rows.append((source_id, dest_id, base_code, title, status, class_code))
 
-    for source_id, dest_id, _base_code, _title, _status in mapped_rows:
+    for source_id, dest_id, _base_code, _title, _status, _class_code in mapped_rows:
         dest_cursor.execute(
             """
             UPDATE HCM3.Job
@@ -1909,23 +2209,25 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
     update_sql = """
         UPDATE HCM3.Job
         SET Code = ?, Title = ?, Status = ?,
+            ClassCode = COALESCE(?, ClassCode),
             LastModificationDate = GETDATE(), LastModifier = 1
         WHERE JobID = ?
           AND (
             ISNULL(Code, N'') <> ISNULL(?, N'')
             OR ISNULL(Title, N'') <> ISNULL(?, N'')
             OR ISNULL(Status, -1) <> ISNULL(?, -1)
+            OR (? IS NOT NULL AND ISNULL(ClassCode, -1) <> ?)
           )
     """
     updated = 0
-    for source_id, dest_id, base_code, title, status in mapped_rows:
+    for source_id, dest_id, base_code, title, status, class_code in mapped_rows:
         code = _unique_token(base_code, source_id, used_codes, max_len=100)
         unique_title = _unique_token(title, source_id, used_titles, max_len=400)
         dest_cursor.execute(
             update_sql,
             (
-                code, unique_title, status, dest_id,
-                code, unique_title, status,
+                code, unique_title, status, class_code, dest_id,
+                code, unique_title, status, class_code, class_code,
             ),
         )
         if dest_cursor.rowcount:
@@ -1935,7 +2237,7 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
 
     # One rank-1 child per migrated parent (ParentRef / GroupCode / ClassCode / Title).
     # InsuranceCode left empty until source mapping is clarified; re-run can fill later.
-    parent_ids = sorted({dest_id for _, dest_id, *_ in mapped_rows})
+    parent_ids = sorted({dest_id for _src, dest_id, *_rest in mapped_rows})
     _ensure_job_rank_children(dest_cnxn, dest_cursor, parent_ids)
 
     return result
@@ -1944,7 +2246,7 @@ def ensure_jobs(source_cnxn, dest_cnxn, dest_cursor, source_job_ids=None):
 def _ensure_job_rank_children(dest_cnxn, dest_cursor, parent_dest_ids):
     """
     For each parent JobID, ensure exactly one child job with:
-      ParentRef=parent, ClassCode=1, GroupCode=1, JobRankNumber=1,
+      ParentRef=parent, ClassCode=parent's class, GroupCode=1, JobRankNumber=1,
       Title=parentTitle + ' ' + JobRankNumber, Code='', Senior=0.
     Does not write InsuranceCode (pending source clarification).
     Idempotent on (ParentRef, JobRankNumber=1).
@@ -2035,6 +2337,13 @@ def _ensure_job_rank_children(dest_cnxn, dest_cursor, parent_dest_ids):
             str(parent_row['Title']).strip() if parent_row['Title'] else DEFAULT_TITLE
         )
         status = int(parent_row['Status']) if parent_row['Status'] is not None else 1
+        parent_class = parent_row['ClassCode']
+        if parent_class is None or (
+            isinstance(parent_class, float) and pd.isna(parent_class)
+        ):
+            parent_class = DEFAULT_JOB_CLASS_CODE
+        else:
+            parent_class = int(parent_class)
         desired_title = f"{parent_title} {CHILD_JOB_RANK_NUMBER}"
         # Cap like parent titles (nvarchar 400 on Job.Title).
         if len(desired_title) > 400:
@@ -2052,7 +2361,7 @@ def _ensure_job_rank_children(dest_cnxn, dest_cursor, parent_dest_ids):
                     last_id,
                     parent_id,
                     child_title,
-                    DEFAULT_JOB_CLASS_CODE,
+                    parent_class,
                     CHILD_JOB_RANK_NUMBER,
                     DEFAULT_JOB_GROUP_CODE,
                     status,
@@ -2066,14 +2375,14 @@ def _ensure_job_rank_children(dest_cnxn, dest_cursor, parent_dest_ids):
                 (
                     parent_id,
                     child_title,
-                    DEFAULT_JOB_CLASS_CODE,
+                    parent_class,
                     CHILD_JOB_RANK_NUMBER,
                     DEFAULT_JOB_GROUP_CODE,
                     status,
                     child_id,
                     parent_id,
                     child_title,
-                    DEFAULT_JOB_CLASS_CODE,
+                    parent_class,
                     CHILD_JOB_RANK_NUMBER,
                     DEFAULT_JOB_GROUP_CODE,
                     status,

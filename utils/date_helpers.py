@@ -27,6 +27,50 @@ def shamsi_to_gregorian(shamsi_str):
     return None
 
 
+def _shamsi_day_exists(year, month, day):
+    try:
+        jdatetime.date(year, month, day)
+        return True
+    except Exception:
+        return False
+
+
+def repair_shamsi_end_date(shamsi_str):
+    """Return a real Shamsi YYYY/MM/DD, clamping days that do not exist.
+
+    Months 7–11 never have day 31, so 31 becomes 30. Esfand 30/31 becomes
+    30 in a leap year and 29 otherwise. Anything still not a real date
+    returns None. Year 1499 is left as-is when the day itself is real.
+    """
+    if shamsi_str is None:
+        return None
+    text = str(shamsi_str).strip().split()[0]
+    parts = text.split('/')
+    if len(parts) != 3:
+        return None
+    try:
+        year, month, day = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    if not (1300 <= year <= 1499 and 1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    if 7 <= month <= 11 and day == 31:
+        day = 30
+    elif month == 12 and day in (30, 31):
+        day = 30 if _shamsi_day_exists(year, 12, 30) else 29
+    if not _shamsi_day_exists(year, month, day):
+        return None
+    return f"{year:04d}/{month:02d}/{day:02d}"
+
+
+def shamsi_end_to_gregorian(shamsi_str):
+    """Gregorian YYYY-MM-DD for a training/relative end date, or None."""
+    repaired = repair_shamsi_end_date(shamsi_str)
+    if repaired is None:
+        return None
+    return shamsi_to_gregorian(repaired)
+
+
 def gregorian_to_shamsi_year_month(value):
     """Gregorian date (datetime, date, or YYYY-MM-DD) to Shamsi YYYYMM. None if empty."""
     if value is None:

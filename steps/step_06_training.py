@@ -16,7 +16,7 @@ import warnings
 from datetime import date
 from db_core import get_connections
 from utils.data_helpers import clean_persian_text, normalize_persian
-from utils.date_helpers import shamsi_to_gregorian
+from utils.date_helpers import shamsi_end_to_gregorian, shamsi_to_gregorian
 from utils.lookup_helpers import ensure_lookup_codes, sync_lookup
 from utils.hcm_extra_settings import ensure_hcm_extra_fields
 
@@ -64,6 +64,21 @@ def _parse_shamsi_date(raw):
     if '_' in date_part or date_part.count('/') != 2:
         return None
     return shamsi_to_gregorian(date_part)
+
+
+def _parse_training_end(raw):
+    """End date, with day 31 in short months moved to the last real day."""
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    date_part = text.split()[0]
+    if date_part in ('', '0', '____/__/__', '/  /', '//', '0/0/0'):
+        return None
+    if '_' in date_part or date_part.count('/') != 2:
+        return None
+    return shamsi_end_to_gregorian(date_part)
 
 
 def setup_training_mapping_table(cursor):
@@ -291,6 +306,7 @@ def run():
                 Extra1Code = ?,
                 Extra2Code = ?,
                 HasCertification = ?,
+                EndDate = COALESCE(EndDate, ?),
                 LastModificationDate = GETDATE(),
                 LastModifier = 1
             WHERE EmployeeTrainingID = ?
@@ -335,6 +351,8 @@ def run():
             except (TypeError, ValueError):
                 has_cert = False
 
+            end_date = _parse_training_end(row['EndDate'])
+
             if source_eh_id in already_mapped:
                 dest_cursor.execute(
                     update_sql,
@@ -343,6 +361,7 @@ def run():
                         extra1_code,
                         extra2_code,
                         has_cert,
+                        end_date,
                         already_mapped[source_eh_id],
                     ),
                 )
@@ -356,7 +375,6 @@ def run():
             course_title = course_title[:400]
 
             start_date = _parse_shamsi_date(row['StartDate'])
-            end_date = _parse_shamsi_date(row['EndDate'])
             execute_date = _parse_shamsi_date(row['ExecuteDate'])
 
             effective_date = execute_date or end_date or start_date

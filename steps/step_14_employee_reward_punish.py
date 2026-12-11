@@ -69,11 +69,15 @@ def _score_value(val):
         return None
 
 
-def _build_description(doc_no, description, note):
+def _build_description(doc_no, description, note, executor):
+    """Document number, the مقام مسئول who issued it, then the free text."""
     parts = []
     doc = clean_persian_text(doc_no) if doc_no is not None else None
     if doc and doc != '0':
         parts.append(f"شماره: {doc}")
+    who = clean_persian_text(executor)
+    if who and who not in ('0', '-------', 'تعاریف پایه', 'مقام مسئول'):
+        parts.append(f"مقام مسئول: {who}")
     desc = clean_persian_text(description)
     if desc:
         parts.append(desc)
@@ -104,9 +108,11 @@ def run():
                 a.HRS_AhDescription AS Description,
                 a.HRS_AhNote AS Note,
                 a.HRS_AhScore AS AhScore,
-                pb.HRS_PayBaseName AS AbetTypeName
+                pb.HRS_PayBaseName AS AbetTypeName,
+                ex.HRS_PayBaseName AS ExecutorName
             FROM dbo.HRS_AbetHistory a
             LEFT JOIN dbo.HRS_PayBase pb ON pb.HRS_PayBaseID = a.HRS_AbetTypeID_fk
+            LEFT JOIN dbo.HRS_PayBase ex ON ex.HRS_PayBaseID = a.HRS_AbetExcutorID_fk
             WHERE a.HRS_AhID > 0
               AND a.TBL_PersonnelID_fk IS NOT NULL
               AND a.TBL_PersonnelID_fk > 0
@@ -132,12 +138,18 @@ def run():
             return
 
         mapped_df = pd.read_sql(
-            "SELECT SourceAbetHistoryID FROM master.dbo.RewardPunishMigrationMapping",
+            """
+            SELECT SourceAbetHistoryID, DestEmployeeRewardPunishID
+            FROM master.dbo.RewardPunishMigrationMapping
+            """,
             dest_cnxn,
         )
         already_mapped = (
-            set(int(x) for x in mapped_df['SourceAbetHistoryID'].tolist())
-            if not mapped_df.empty else set()
+            {
+                int(row['SourceAbetHistoryID']): int(row['DestEmployeeRewardPunishID'])
+                for _, row in mapped_df.iterrows()
+            }
+            if not mapped_df.empty else {}
         )
 
         print("Preparing ID generator...")
@@ -155,8 +167,17 @@ def run():
                 SourceAbetHistoryID, DestEmployeeRewardPunishID
             ) VALUES (?, ?)
         """
+        update_sql = """
+            UPDATE HCM3.EmployeeRewardPunish
+            SET Description = ?,
+                LastModificationDate = GETDATE(),
+                LastModifier = 1
+            WHERE EmployeeRewardPunishID = ?
+              AND ISNULL(Description, N'') <> ISNULL(?, N'')
+        """
 
         inserted = 0
+        updated = 0
         skipped_already_mapped = 0
         defaulted_effective = 0
         today_str = date.today().strftime('%Y-%m-%d')
@@ -164,8 +185,18 @@ def run():
         print(f"Inserting EmployeeRewardPunish records ({len(work_df)} candidates)...")
         for _, row in work_df.iterrows():
             source_id = int(row['SourceAbetHistoryID'])
+            description = _build_description(
+                row['DocumentNo'], row['Description'], row['Note'], row['ExecutorName']
+            )
             if source_id in already_mapped:
-                skipped_already_mapped += 1
+                dest_cursor.execute(
+                    update_sql,
+                    (description, already_mapped[source_id], description),
+                )
+                if dest_cursor.rowcount:
+                    updated += 1
+                else:
+                    skipped_already_mapped += 1
                 continue
 
             title = clean_persian_text(row['AbetTypeName']) or DEFAULT_TITLE
@@ -179,9 +210,6 @@ def run():
                 defaulted_effective += 1
 
             score = _score_value(row['AhScore'])
-            description = _build_description(
-                row['DocumentNo'], row['Description'], row['Note']
-            )
 
             last_id += 1
             dest_cursor.execute(insert_sql, (
@@ -193,7 +221,7 @@ def run():
                 description,
             ))
             dest_cursor.execute(insert_mapping_sql, (source_id, last_id))
-            already_mapped.add(source_id)
+            already_mapped[source_id] = last_id
             inserted += 1
 
         dest_cursor.execute(
@@ -204,8 +232,9 @@ def run():
         dest_cnxn.commit()
         print(
             f"Success! EmployeeRewardPunish inserted: {inserted}. "
+            f"Descriptions updated: {updated}. "
             f"Skipped (no employee): {skipped_no_employee}. "
-            f"Skipped (already mapped): {skipped_already_mapped}. "
+            f"Skipped (already mapped, description unchanged): {skipped_already_mapped}. "
             f"Defaulted effective date: {defaulted_effective}."
         )
 

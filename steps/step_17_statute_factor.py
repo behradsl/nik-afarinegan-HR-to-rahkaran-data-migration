@@ -19,6 +19,7 @@ from pathlib import Path
 from db_core import get_connections
 from utils.data_helpers import clean_persian_text, normalize_persian
 from utils.roll_formula_properties import (
+    SCORE_PARENT_ID,
     STATUTE_PARENT_ID,
     STATUTE_PARENT_IDS,
     build_roll_property_targets,
@@ -39,6 +40,10 @@ PERIOD_MONTHLY = 1
 TYPE_PRIMARY = 1
 TYPE_SECONDARY = 2
 RELATED_IN_SERVICE = 1
+# SYS3.Lookup StatuteFactorMeasurementUnit. Newer Rahkaran builds require this
+# column; older ones do not have it.
+UNIT_MONEY = 1
+UNIT_NUMBER = 2
 
 PROPERTY_STATUS_ACTIVE = 1
 FORMULA_MODULE_STAFF = 'Staff'
@@ -268,13 +273,19 @@ def _clear_previously_migrated_properties(dest_cursor, dest_cnxn):
         DELETE f
         FROM HCM3.Formula f
         WHERE f.ModuleName = 'Staff'
-          AND f.Description LIKE N'[Migrated from source%'
+          AND f.Description LIKE N'[[]Migrated from source%'
           AND NOT EXISTS (
               SELECT 1 FROM HCM3.StatuteFactorProperty sfp
               WHERE sfp.FormulaRef = f.FormulaID
           )
     """)
     print("  -> Cleared previous migrated statute-factor properties/formulas.")
+
+
+def _has_column(cursor, table, column):
+    cursor.execute("SELECT COL_LENGTH(?, ?)", (table, column))
+    row = cursor.fetchone()
+    return row is not None and row[0] is not None
 
 
 def _type_code(parent_id):
@@ -286,6 +297,25 @@ def _type_code(parent_id):
     if parent == STATUTE_PARENT_ID:
         return TYPE_PRIMARY
     return TYPE_SECONDARY
+
+
+def _measurement_unit(row):
+    """
+    عوامل حکمی store a money amount (HRS_RddPrice) → واحد پولی.
+    امتیازات فردی and سابقه خدمت store a count (score or days) → عدد.
+    """
+    try:
+        if int(row.get("IsServiceHistory") or 0) == 1:
+            return UNIT_NUMBER
+    except (TypeError, ValueError):
+        pass
+    try:
+        parent = int(row.get("ParentFactorID"))
+    except (TypeError, ValueError):
+        parent = STATUTE_PARENT_ID
+    if parent == SCORE_PARENT_ID:
+        return UNIT_NUMBER
+    return UNIT_MONEY
 
 
 def _purge_non_parent2_statute_factors(source_cnxn, dest_cnxn, dest_cursor):
@@ -371,6 +401,27 @@ def _migrate_factor_masters(source_cnxn, dest_cnxn, dest_cursor):
     inserted = 0
     linked = 0
     types_updated = 0
+    has_unit = _has_column(
+        dest_cursor, "HCM3.StatuteFactor", "MeasurementUnitCode"
+    )
+    if has_unit:
+        insert_factor_sql = """
+            INSERT INTO HCM3.StatuteFactor (
+                StatuteFactorID, Name, Title, PeriodCode, TypeCode,
+                RelatedStatuteTypeCode, MeasurementUnitCode, Description,
+                VisibleInStatute, VisibleInEmployee,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, GETDATE(), 1, GETDATE(), 1)
+        """
+    else:
+        insert_factor_sql = """
+            INSERT INTO HCM3.StatuteFactor (
+                StatuteFactorID, Name, Title, PeriodCode, TypeCode,
+                RelatedStatuteTypeCode, Description,
+                VisibleInStatute, VisibleInEmployee,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, GETDATE(), 1, GETDATE(), 1)
+        """
 
     for _, row in factors_df.iterrows():
         src_id = int(row["SourcePayrollFactorID"])
@@ -399,25 +450,21 @@ def _migrate_factor_masters(source_cnxn, dest_cnxn, dest_cursor):
         description = (
             clean_persian_text(note)
             if note is not None and str(note).strip()
-            else f"Migrated from PAY_PayrollFactor {src_id} (parent={parent_id})"
+            else ''
         )
         name = f"Mig_Pf_{src_id}"
-        dest_cursor.execute("""
-            INSERT INTO HCM3.StatuteFactor (
-                StatuteFactorID, Name, Title, PeriodCode, TypeCode,
-                RelatedStatuteTypeCode, Description,
-                VisibleInStatute, VisibleInEmployee,
-                CreationDate, Creator, LastModificationDate, LastModifier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, GETDATE(), 1, GETDATE(), 1)
-        """, (
+        values = [
             next_id,
             name,
             title,
             PERIOD_MONTHLY,
             factor_type,
             RELATED_IN_SERVICE,
-            description,
-        ))
+        ]
+        if has_unit:
+            values.append(_measurement_unit(row))
+        values.append(description)
+        dest_cursor.execute(insert_factor_sql, values)
         dest_cursor.execute("""
             INSERT INTO master.dbo.StatuteFactorMigrationMapping
                 (SourcePayrollFactorID, DestStatuteFactorID)
@@ -500,13 +547,24 @@ def _migrate_factor_properties(source_cnxn, dest_cnxn, dest_cursor):
             CreationDate, Creator, LastModificationDate, LastModifier
         ) VALUES (?, ?, ?, ?, ?, GETDATE(), 1, GETDATE(), 1)
     """
-    insert_property_sql = """
-        INSERT INTO HCM3.StatuteFactorProperty (
-            StatuteFactorPropertyID, StatuteFactorRef, EmploymentTypeRef,
-            IssueYearMonth, ApplyYearMonth, Status, FormulaRef,
-            CreationDate, Creator, LastModificationDate, LastModifier
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, GETDATE(), 1, GETDATE(), 1)
-    """
+    if _has_column(dest_cursor, "HCM3.StatuteFactorProperty", "IsEdited"):
+        # Newer Rahkaran: IsEdited is required. These rows are the initial
+        # formula, not a later manual edit of an existing property.
+        insert_property_sql = """
+            INSERT INTO HCM3.StatuteFactorProperty (
+                StatuteFactorPropertyID, StatuteFactorRef, EmploymentTypeRef,
+                IssueYearMonth, ApplyYearMonth, Status, FormulaRef, IsEdited,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, GETDATE(), 1, GETDATE(), 1)
+        """
+    else:
+        insert_property_sql = """
+            INSERT INTO HCM3.StatuteFactorProperty (
+                StatuteFactorPropertyID, StatuteFactorRef, EmploymentTypeRef,
+                IssueYearMonth, ApplyYearMonth, Status, FormulaRef,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, GETDATE(), 1, GETDATE(), 1)
+        """
     insert_prop_map_sql = """
         INSERT INTO master.dbo.StatuteFactorPropertyMigrationMapping (
             SourcePayrollFactorID, EffectiveFromMonth, DestEmploymentTypeID,
@@ -699,6 +757,58 @@ def _write_expert_factor_review(source_cnxn, dest_cnxn):
     print(f"  -> Expert review written under {EXPERT_REVIEW_DIR}")
 
 
+def _clear_migration_placeholder_text(dest_cursor):
+    """Drop the short migration sentences the HR review clears.
+
+    Factor descriptions that are only "Migrated from PAY_PayrollFactor …"
+    become empty. Formula descriptions that are the short
+    "[Migrated from source …]" wrapper around `return 0;` become
+    "مقدار بازگشتی = 0". Longer descriptions keep the source rule.
+    Cleanup still finds these rows through the mapping tables.
+    """
+    zero_text = 'مقدار بازگشتی = 0 ؛\r\n'
+    dest_cursor.execute(
+        """
+        UPDATE HCM3.StatuteFactor
+        SET Description = N'',
+            LastModificationDate = GETDATE(),
+            LastModifier = 1
+        WHERE StatuteFactorID IN (
+            SELECT DestStatuteFactorID
+            FROM master.dbo.StatuteFactorMigrationMapping
+        )
+          AND Description LIKE N'Migrated from PAY[_]PayrollFactor%'
+          AND LEN(Description) <= 4000
+        """
+    )
+    factors_cleared = dest_cursor.rowcount if dest_cursor.rowcount and dest_cursor.rowcount > 0 else 0
+    dest_cursor.execute(
+        """
+        UPDATE HCM3.Formula
+        SET Description = ?,
+            LastModificationDate = GETDATE(),
+            LastModifier = 1
+        WHERE FormulaID IN (
+            SELECT DestFormulaID
+            FROM master.dbo.StatuteFactorPropertyMigrationMapping
+        )
+          AND Description LIKE N'[[]Migrated from source%'
+          AND LEN(Description) <= 4000
+          AND REPLACE(REPLACE(REPLACE(REPLACE(
+                CAST(FormulaBody AS nvarchar(max)), N' ', N''),
+                NCHAR(13), N''), NCHAR(10), N''), NCHAR(9), N'') = N'return0;'
+        """,
+        (zero_text,),
+    )
+    formulas_cleared = dest_cursor.rowcount if dest_cursor.rowcount and dest_cursor.rowcount > 0 else 0
+    if factors_cleared or formulas_cleared:
+        print(
+            f"  -> Cleared migration placeholder text: "
+            f"{factors_cleared} factor description(s), "
+            f"{formulas_cleared} formula description(s)."
+        )
+
+
 def run():
     print(
         "\n--- Running Step 17: Statute Factor Migration "
@@ -717,6 +827,7 @@ def run():
         _purge_non_parent2_statute_factors(source_cnxn, dest_cnxn, dest_cursor)
         _migrate_factor_masters(source_cnxn, dest_cnxn, dest_cursor)
         _migrate_factor_properties(source_cnxn, dest_cnxn, dest_cursor)
+        _clear_migration_placeholder_text(dest_cursor)
         _write_expert_factor_review(source_cnxn, dest_cnxn)
 
         dest_cnxn.commit()

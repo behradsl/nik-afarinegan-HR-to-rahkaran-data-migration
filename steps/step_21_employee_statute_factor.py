@@ -13,6 +13,7 @@ property was defined and can be later than ApplyYearMonth.
 """
 import bisect
 import csv
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 import jdatetime
@@ -42,6 +43,34 @@ INSERT_BATCH = 4000
 VALUE_DETAIL_PRICE = "detail_price"
 VALUE_SCORE_SYSTEM = "score_system"
 VALUE_SCORE_USER = "score_user"
+VALUE_AREA_PERCENT = "area_percent"
+
+# Percentage factors for بدی آب و هوا (176) and مناطق کمتر توسعه یافته (175).
+# Synthetic source ids stay out of the real payroll-factor key space so the
+# value mapping can hold both the amount and the percentage for one statute.
+AREA_FACTORS = (
+    ("Cmsl_In_DarsadMahroom", "درصد مناطق کمتر توسعه یافته", -175, "Mig_Pf_175", 175),
+    ("Cmsl_In_DarsadAboHava", "درصد بدی آب و هوا", -176, "Mig_Pf_176", 176),
+)
+AREA_EMPLOYMENT_TITLES = (
+    "انجام کار مشخص",
+    "کارمند حکمی",
+    "کارمند پیمانی",
+    "کارمند رسمی",
+    "کارمند رسمی-آزمایشی",
+)
+AREA_BASE_TITLES = (
+    "حق شغل (خدمات کشوری)",
+    "فوق العاده مدیریت (خدمات کشوری)",
+    "حق شاغل (خدمات کشوری)",
+    "تفاوت بند(ی) قانون بودجه 98",
+    "تفاوت جزء (1) بند الف بودجه 97",
+    "تفاوت جزء (1) بند الف بودجه 97 و تفاوت بند(ی) قانون بودجه 98",
+)
+AREA_PROPERTY_MONTH = 130001
+AREA_FORMULA_BODY = " return 0;"
+AREA_FORMULA_DESCRIPTION = "مقدار بازگشتی = 0 ؛\r\n"
+_SQL_INT_MAX = 2147483647
 
 _NOT_DELETED_SCORE = SCORE_LIVE_FILTER
 
@@ -479,6 +508,528 @@ def _migrate_frame(
     return next_id, inserted
 
 
+def _as_decimal(value):
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    return Decimal(str(value))
+
+
+def _area_percent(amount, base, old_percent):
+    """Old percentage when it reproduces the amount, otherwise amount / base."""
+    if amount is None or base is None or base <= 0 or amount == 0:
+        return None
+    hundred = Decimal(100)
+    if (
+        old_percent is not None
+        and abs(amount - old_percent * base / hundred) < 1
+    ):
+        return old_percent
+    computed = (amount * hundred / base).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if abs(amount - computed * base / hundred) < 1:
+        return computed
+    return None
+
+
+def _mapping_object_id(cursor, table_name):
+    cursor.execute("SELECT OBJECT_ID(?)", (f"master.dbo.{table_name}",))
+    row = cursor.fetchone()
+    return row is not None and row[0] is not None
+
+
+def _dest_column(cursor, table, column):
+    cursor.execute("SELECT COL_LENGTH(?, ?)", (table, column))
+    row = cursor.fetchone()
+    return row is not None and row[0] is not None
+
+
+def _ensure_area_factor(dest_cursor, name, title, source_id, has_unit):
+    """Return (factor_id, owned_by_migration). None when it cannot be registered."""
+    dest_cursor.execute(
+        "SELECT StatuteFactorID FROM HCM3.StatuteFactor WHERE Name = ?",
+        (name,),
+    )
+    existing = dest_cursor.fetchone()
+    dest_cursor.execute(
+        """
+        SELECT DestStatuteFactorID
+        FROM master.dbo.StatuteFactorMigrationMapping
+        WHERE SourcePayrollFactorID = ?
+        """,
+        (source_id,),
+    )
+    mapped = dest_cursor.fetchone()
+    if existing is not None:
+        factor_id = int(existing[0])
+        owned = mapped is not None and int(mapped[0]) == factor_id
+        return factor_id, owned
+    if mapped is not None:
+        dest_cursor.execute(
+            "SELECT 1 FROM HCM3.StatuteFactor WHERE StatuteFactorID = ?",
+            (int(mapped[0]),),
+        )
+        if dest_cursor.fetchone() is not None:
+            print(
+                f"  -> {name} is missing and source id {source_id} "
+                "already points at another factor. Percentage rows skipped."
+            )
+            return None, False
+        dest_cursor.execute(
+            """
+            DELETE FROM master.dbo.StatuteFactorMigrationMapping
+            WHERE SourcePayrollFactorID = ?
+            """,
+            (source_id,),
+        )
+    last_id = _ensure_table_id(dest_cursor, "HCM3.StatuteFactor") + 1
+    if has_unit:
+        dest_cursor.execute(
+            """
+            INSERT INTO HCM3.StatuteFactor (
+                StatuteFactorID, Name, Title, PeriodCode, TypeCode,
+                RelatedStatuteTypeCode, MeasurementUnitCode, Description,
+                VisibleInStatute, VisibleInEmployee,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, 1, 2, 1, 2, N'', 1, 0, GETDATE(), 1, GETDATE(), 1)
+            """,
+            (last_id, name, title),
+        )
+    else:
+        dest_cursor.execute(
+            """
+            INSERT INTO HCM3.StatuteFactor (
+                StatuteFactorID, Name, Title, PeriodCode, TypeCode,
+                RelatedStatuteTypeCode, Description,
+                VisibleInStatute, VisibleInEmployee,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, 1, 2, 1, N'', 1, 0, GETDATE(), 1, GETDATE(), 1)
+            """,
+            (last_id, name, title),
+        )
+    dest_cursor.execute(
+        """
+        INSERT INTO master.dbo.StatuteFactorMigrationMapping
+            (SourcePayrollFactorID, DestStatuteFactorID)
+        VALUES (?, ?)
+        """,
+        (source_id, last_id),
+    )
+    dest_cursor.execute(
+        "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
+        (last_id, "HCM3.StatuteFactor"),
+    )
+    print(f"  -> Created statute factor {name} ({title}).")
+    return last_id, True
+
+
+def _ensure_area_property(dest_cursor, factor_id, source_id, employment_type_id, uiobject, has_edited):
+    dest_cursor.execute(
+        """
+        SELECT TOP 1 StatuteFactorPropertyID
+        FROM HCM3.StatuteFactorProperty
+        WHERE StatuteFactorRef = ? AND EmploymentTypeRef = ?
+        ORDER BY ApplyYearMonth DESC, IssueYearMonth DESC
+        """,
+        (factor_id, employment_type_id),
+    )
+    found = dest_cursor.fetchone()
+    if found is not None:
+        property_id = int(found[0])
+        dest_cursor.execute(
+            """
+            SELECT 1
+            FROM master.dbo.StatuteFactorPropertyMigrationMapping
+            WHERE SourcePayrollFactorID = ?
+              AND EffectiveFromMonth = ?
+              AND DestEmploymentTypeID = ?
+            """,
+            (source_id, AREA_PROPERTY_MONTH, employment_type_id),
+        )
+        if dest_cursor.fetchone() is None:
+            dest_cursor.execute(
+                """
+                SELECT FormulaRef
+                FROM HCM3.StatuteFactorProperty
+                WHERE StatuteFactorPropertyID = ?
+                """,
+                (property_id,),
+            )
+            formula_row = dest_cursor.fetchone()
+            formula_id = None if formula_row is None else formula_row[0]
+            if formula_id is not None:
+                dest_cursor.execute(
+                    """
+                    SELECT 1
+                    FROM HCM3.StatuteFactorProperty
+                    WHERE FormulaRef = ? AND StatuteFactorRef <> ?
+                    """,
+                    (int(formula_id), factor_id),
+                )
+                if dest_cursor.fetchone() is not None:
+                    formula_id = None
+            if formula_id is None:
+                formula_id = _ensure_table_id(dest_cursor, "HCM3.Formula") + 1
+                dest_cursor.execute(
+                    """
+                    INSERT INTO HCM3.Formula (
+                        FormulaID, FormulaBody, UIObject, ModuleName, Description,
+                        CreationDate, Creator, LastModificationDate, LastModifier
+                    ) VALUES (?, ?, ?, N'Staff', ?, GETDATE(), 1, GETDATE(), 1)
+                    """,
+                    (formula_id, AREA_FORMULA_BODY, uiobject, AREA_FORMULA_DESCRIPTION),
+                )
+                dest_cursor.execute(
+                    """
+                    UPDATE HCM3.StatuteFactorProperty
+                    SET FormulaRef = ?, LastModificationDate = GETDATE(), LastModifier = 1
+                    WHERE StatuteFactorPropertyID = ?
+                    """,
+                    (formula_id, property_id),
+                )
+                dest_cursor.execute(
+                    "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
+                    (formula_id, "HCM3.Formula"),
+                )
+            dest_cursor.execute(
+                """
+                INSERT INTO master.dbo.StatuteFactorPropertyMigrationMapping (
+                    SourcePayrollFactorID, EffectiveFromMonth, DestEmploymentTypeID,
+                    SlotCode, SourceBackFormulaID, DestStatuteFactorPropertyID,
+                    DestFormulaID, OutputExpr, StatutePure, HasSelf,
+                    NonRdFactorRefs, DeferredReason, IssueYearMonth, ApplyYearMonth
+                ) VALUES (?, ?, ?, N'ALL', NULL, ?, ?, N'', 0, 0, NULL, NULL, ?, ?)
+                """,
+                (
+                    source_id, AREA_PROPERTY_MONTH, employment_type_id,
+                    property_id, int(formula_id),
+                    AREA_PROPERTY_MONTH, AREA_PROPERTY_MONTH,
+                ),
+            )
+        return property_id
+    formula_id = _ensure_table_id(dest_cursor, "HCM3.Formula") + 1
+    dest_cursor.execute(
+        """
+        INSERT INTO HCM3.Formula (
+            FormulaID, FormulaBody, UIObject, ModuleName, Description,
+            CreationDate, Creator, LastModificationDate, LastModifier
+        ) VALUES (?, ?, ?, N'Staff', ?, GETDATE(), 1, GETDATE(), 1)
+        """,
+        (formula_id, AREA_FORMULA_BODY, uiobject, AREA_FORMULA_DESCRIPTION),
+    )
+    property_id = _ensure_table_id(dest_cursor, "HCM3.StatuteFactorProperty") + 1
+    if has_edited:
+        dest_cursor.execute(
+            """
+            INSERT INTO HCM3.StatuteFactorProperty (
+                StatuteFactorPropertyID, StatuteFactorRef, EmploymentTypeRef,
+                IssueYearMonth, ApplyYearMonth, Status, FormulaRef, IsEdited,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, 0, GETDATE(), 1, GETDATE(), 1)
+            """,
+            (
+                property_id, factor_id, employment_type_id,
+                AREA_PROPERTY_MONTH, AREA_PROPERTY_MONTH, formula_id,
+            ),
+        )
+    else:
+        dest_cursor.execute(
+            """
+            INSERT INTO HCM3.StatuteFactorProperty (
+                StatuteFactorPropertyID, StatuteFactorRef, EmploymentTypeRef,
+                IssueYearMonth, ApplyYearMonth, Status, FormulaRef,
+                CreationDate, Creator, LastModificationDate, LastModifier
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, GETDATE(), 1, GETDATE(), 1)
+            """,
+            (
+                property_id, factor_id, employment_type_id,
+                AREA_PROPERTY_MONTH, AREA_PROPERTY_MONTH, formula_id,
+            ),
+        )
+    dest_cursor.execute(
+        """
+        DELETE FROM master.dbo.StatuteFactorPropertyMigrationMapping
+        WHERE SourcePayrollFactorID = ?
+          AND EffectiveFromMonth = ?
+          AND DestEmploymentTypeID = ?
+        """,
+        (source_id, AREA_PROPERTY_MONTH, employment_type_id),
+    )
+    dest_cursor.execute(
+        """
+        INSERT INTO master.dbo.StatuteFactorPropertyMigrationMapping (
+            SourcePayrollFactorID, EffectiveFromMonth, DestEmploymentTypeID,
+            SlotCode, SourceBackFormulaID, DestStatuteFactorPropertyID,
+            DestFormulaID, OutputExpr, StatutePure, HasSelf,
+            NonRdFactorRefs, DeferredReason, IssueYearMonth, ApplyYearMonth
+        ) VALUES (?, ?, ?, N'ALL', NULL, ?, ?, N'', 0, 0, NULL, NULL, ?, ?)
+        """,
+        (
+            source_id, AREA_PROPERTY_MONTH, employment_type_id,
+            property_id, formula_id, AREA_PROPERTY_MONTH, AREA_PROPERTY_MONTH,
+        ),
+    )
+    dest_cursor.execute(
+        "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
+        (formula_id, "HCM3.Formula"),
+    )
+    dest_cursor.execute(
+        "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
+        (property_id, "HCM3.StatuteFactorProperty"),
+    )
+    return property_id
+
+
+def _migrate_area_percentages(source_cnxn, dest_cnxn, dest_cursor, next_id):
+    """Write درصد بدی آب و هوا and درصد مناطق کمتر توسعه یافته on the latest statute.
+
+    New factors, properties, formulas, and value rows are registered in the
+    migration maps so cleanup deletes them. A factor that already exists
+    under the CMSL name is left in place; only the value rows are mapped.
+    """
+    print("  -> Area percentages (175 / 176)...")
+    if not _mapping_object_id(dest_cursor, "StatuteFactorMigrationMapping"):
+        print("  -> Statute factor mapping is missing. Area percentages skipped.")
+        return next_id, 0
+    if not _mapping_object_id(dest_cursor, "StatuteFactorPropertyMigrationMapping"):
+        print("  -> Statute factor property mapping is missing. Area percentages skipped.")
+        return next_id, 0
+
+    has_unit = _dest_column(dest_cursor, "HCM3.StatuteFactor", "MeasurementUnitCode")
+    has_edited = _dest_column(dest_cursor, "HCM3.StatuteFactorProperty", "IsEdited")
+    ui_path = Path(__file__).resolve().parent.parent / "utils" / "formula_uiobject_return0.bin"
+    uiobject = ui_path.read_bytes()
+
+    factors = []
+    for name, title, source_id, amount_name, old_pf in AREA_FACTORS:
+        factor_id, owned = _ensure_area_factor(
+            dest_cursor, name, title, source_id, has_unit
+        )
+        if factor_id is None:
+            print("  -> Area percentages skipped.")
+            return next_id, 0
+        factors.append({
+            "name": name,
+            "source_id": source_id,
+            "amount_name": amount_name,
+            "old_pf": old_pf,
+            "factor_id": factor_id,
+            "owned": owned,
+        })
+
+    employment_df = pd.read_sql(
+        """
+        SELECT EmploymentTypeID
+        FROM HCM3.EmploymentType
+        WHERE LTRIM(RTRIM(Title)) IN ({marks})
+        """.format(marks=",".join("?" * len(AREA_EMPLOYMENT_TITLES))),
+        dest_cnxn,
+        params=list(AREA_EMPLOYMENT_TITLES),
+    )
+    employment_ids = [int(x) for x in employment_df["EmploymentTypeID"].tolist()]
+    if not employment_ids:
+        print("  -> No group-A employment types. Area percentages skipped.")
+        return next_id, 0
+
+    properties = {}
+    for factor in factors:
+        for employment_id in employment_ids:
+            if factor["owned"]:
+                prop_id = _ensure_area_property(
+                    dest_cursor,
+                    factor["factor_id"],
+                    factor["source_id"],
+                    employment_id,
+                    uiobject,
+                    has_edited,
+                )
+            else:
+                dest_cursor.execute(
+                    """
+                    SELECT TOP 1 StatuteFactorPropertyID
+                    FROM HCM3.StatuteFactorProperty
+                    WHERE StatuteFactorRef = ? AND EmploymentTypeRef = ?
+                    ORDER BY ApplyYearMonth DESC, IssueYearMonth DESC
+                    """,
+                    (factor["factor_id"], employment_id),
+                )
+                found = dest_cursor.fetchone()
+                prop_id = int(found[0]) if found else None
+            properties[(factor["factor_id"], employment_id)] = prop_id
+
+    old_df = pd.read_sql(
+        """
+        SELECT personnel_id, pf, pct
+        FROM (
+            SELECT
+                d.TBL_PersonnelID_fk AS personnel_id,
+                dd.PAY_PfID_fk AS pf,
+                CAST(dd.HRS_RddPercent AS decimal(18, 4)) AS pct,
+                ROW_NUMBER() OVER (
+                    PARTITION BY d.TBL_PersonnelID_fk, dd.PAY_PfID_fk
+                    ORDER BY d.HRS_RdExcuteDate DESC, d.HRS_RdID DESC
+                ) AS k
+            FROM dbo.HRS_RuleDocument d
+            JOIN dbo.HRS_RuleDocumentDetail dd ON dd.HRS_RdID_fk = d.HRS_RdID
+            WHERE dd.PAY_PfID_fk IN (175, 176)
+              AND dd.HRS_RddActive = 1
+              AND ISNULL(d.HRS_RdDeleteDate, '') = ''
+              AND dd.HRS_RddPrice <> 0
+        ) ranked
+        WHERE k = 1
+        """,
+        source_cnxn,
+    )
+    old_percent = {}
+    if not old_df.empty:
+        for row in old_df.itertuples(index=False):
+            old_percent[(int(row.personnel_id), int(row.pf))] = _as_decimal(row.pct)
+
+    this_year = jdatetime.date.today().year
+    min_issue = (this_year - 1) * 100
+    mahroom_id = factors[0]["factor_id"]
+    weather_id = factors[1]["factor_id"]
+    base_marks = ",".join("?" * len(AREA_BASE_TITLES))
+    et_marks = ",".join("?" * len(employment_ids))
+    candidates = pd.read_sql(
+        """
+        WITH ls AS (
+            SELECT
+                es.EmployeeStatuteID, es.EmployeeRef, es.EmploymentTypeRef,
+                es.IssueYearMonth, es.ApplyDate, es.IssueDate, es.CreationDate,
+                ROW_NUMBER() OVER (
+                    PARTITION BY es.EmployeeRef
+                    ORDER BY es.ApplyDate DESC, es.IssueDate DESC, es.EmployeeStatuteID DESC
+                ) AS rn
+            FROM HCM3.EmployeeStatute es
+            WHERE EXISTS (
+                SELECT 1
+                FROM HCM3.EmployeeStatuteFactor f0
+                JOIN HCM3.StatuteFactor s0 ON s0.StatuteFactorID = f0.StatuteFactorRef
+                WHERE f0.EmployeeStatuteRef = es.EmployeeStatuteID
+                  AND s0.Name IN (N'Mig_Pf_175', N'Mig_Pf_176')
+                  AND f0.Value <> 0
+            )
+        )
+        SELECT
+            ls.EmployeeStatuteID, ls.EmploymentTypeRef, pm.SourceID,
+            x.base, x.a175, x.a176, x.has175, x.has176
+        FROM ls
+        JOIN HCM3.Employee e ON e.EmployeeID = ls.EmployeeRef
+        LEFT JOIN master.dbo.PartyMigrationMapping pm ON pm.DestPartyID = e.PartyRef
+        CROSS APPLY (
+            SELECT
+                SUM(CASE WHEN LTRIM(RTRIM(sf.Title)) IN ({base_marks})
+                         THEN f.Value ELSE 0 END) AS base,
+                SUM(CASE WHEN sf.Name = N'Mig_Pf_175' THEN f.Value ELSE 0 END) AS a175,
+                SUM(CASE WHEN sf.Name = N'Mig_Pf_176' THEN f.Value ELSE 0 END) AS a176,
+                MAX(CASE WHEN f.StatuteFactorRef = ? THEN 1 ELSE 0 END) AS has175,
+                MAX(CASE WHEN f.StatuteFactorRef = ? THEN 1 ELSE 0 END) AS has176
+            FROM HCM3.EmployeeStatuteFactor f
+            JOIN HCM3.StatuteFactor sf ON sf.StatuteFactorID = f.StatuteFactorRef
+            WHERE f.EmployeeStatuteRef = ls.EmployeeStatuteID
+        ) x
+        WHERE ls.rn = 1
+          AND ls.EmploymentTypeRef IN ({et_marks})
+          AND (x.a175 <> 0 OR x.a176 <> 0)
+          AND ls.IssueYearMonth >= ?
+          AND NOT EXISTS (
+              SELECT 1
+              FROM HCM3.EmployeeStatute later
+              WHERE later.EmployeeRef = ls.EmployeeRef
+                AND later.CreationDate < DATEADD(day, 1, ls.CreationDate)
+                AND (
+                    later.ApplyDate > ls.ApplyDate
+                    OR (later.ApplyDate = ls.ApplyDate AND (
+                        later.IssueDate > ls.IssueDate
+                        OR (later.IssueDate = ls.IssueDate
+                            AND later.EmployeeStatuteID > ls.EmployeeStatuteID)
+                    ))
+                )
+          )
+        """.format(base_marks=base_marks, et_marks=et_marks),
+        dest_cnxn,
+        params=(
+            list(AREA_BASE_TITLES)
+            + [mahroom_id, weather_id]
+            + employment_ids
+            + [min_issue]
+        ),
+    )
+    mapped = pd.read_sql(
+        """
+        SELECT SourceRuleDocumentID, SourcePayrollFactorID
+        FROM master.dbo.EmployeeStatuteFactorMigrationMapping
+        WHERE SourcePayrollFactorID IN (-175, -176)
+        """,
+        dest_cnxn,
+    )
+    mapped_keys = set()
+    if not mapped.empty:
+        mapped_keys = set(zip(
+            mapped["SourceRuleDocumentID"].astype(int),
+            mapped["SourcePayrollFactorID"].astype(int),
+        ))
+
+    factor_rows = []
+    map_rows = []
+    inserted = 0
+    skipped_property = 0
+    skipped_percent = 0
+    lines = (
+        (factors[0], "a175", "has175"),
+        (factors[1], "a176", "has176"),
+    )
+    for row in candidates.itertuples(index=False):
+        statute_id = int(row.EmployeeStatuteID)
+        if statute_id > _SQL_INT_MAX:
+            skipped_percent += 1
+            continue
+        personnel_id = None if pd.isna(row.SourceID) else int(row.SourceID)
+        base = _as_decimal(row.base) or Decimal(0)
+        employment_id = int(row.EmploymentTypeRef)
+        for factor, amount_attr, has_attr in lines:
+            if int(getattr(row, has_attr) or 0) == 1:
+                continue
+            amount = _as_decimal(getattr(row, amount_attr)) or Decimal(0)
+            if amount == 0:
+                continue
+            key = (statute_id, factor["source_id"])
+            if key in mapped_keys:
+                continue
+            prop_id = properties.get((factor["factor_id"], employment_id))
+            if prop_id is None:
+                skipped_property += 1
+                continue
+            old = old_percent.get((personnel_id, factor["old_pf"])) if personnel_id else None
+            percent = _area_percent(amount, base, old)
+            if percent is None:
+                skipped_percent += 1
+                continue
+            next_id += 1
+            factor_rows.append((
+                next_id,
+                statute_id,
+                factor["factor_id"],
+                prop_id,
+                percent,
+                percent,
+            ))
+            map_rows.append((
+                statute_id,
+                factor["source_id"],
+                VALUE_AREA_PERCENT,
+                next_id,
+            ))
+            mapped_keys.add(key)
+            inserted += 1
+    _flush(dest_cursor, factor_rows, map_rows)
+    print(
+        f"  -> Area percentages inserted: {inserted}. "
+        f"Skipped (no property): {skipped_property}. "
+        f"Skipped (percentage does not reproduce the amount): {skipped_percent}."
+    )
+    return next_id, inserted
+
+
 def run():
     print("\n--- Running Step 21: Employee Statute Factor Values ---")
     source_cnxn, dest_cnxn = get_connections()
@@ -546,6 +1097,10 @@ def run():
             total += inserted
             print(f"  -> {source_name}: inserted {inserted}.")
 
+        next_id, area_inserted = _migrate_area_percentages(
+            source_cnxn, dest_cnxn, dest_cursor, next_id
+        )
+        total += area_inserted
         dest_cursor.execute(
             "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
             (next_id, "HCM3.EmployeeStatuteFactor"),
@@ -649,6 +1204,10 @@ def insert_missing_detail_prices(include_detail=True, include_scores=True):
                 ))
             total += inserted
             print(f"  -> {source_name}: inserted {inserted}.")
+        next_id, area_inserted = _migrate_area_percentages(
+            source_cnxn, dest_cnxn, dest_cursor, next_id
+        )
+        total += area_inserted
         dest_cursor.execute(
             "UPDATE SYS3.tableIdGen SET LastId = ? WHERE TableName = ?",
             (next_id, "HCM3.EmployeeStatuteFactor"),
